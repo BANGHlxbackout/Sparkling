@@ -3763,7 +3763,7 @@ def cmd_eval(
             num_reviews=max(1, num_reviews),
             temperature=temperature,
         )
-    except LLMError as exc:
+    except (LLMError, ValueError, json.JSONDecodeError) as exc:
         print(f"LLM error during evaluation: {exc}", file=sys.stderr)
         return 1
 
