@@ -1535,7 +1535,7 @@ def cmd_ask(root_dir: Path, prompt: str | None, system_prompt: str, provider: st
         resolved_prompt = DEFAULT_ASK_SMOKE_PROMPT
     try:
         response = client.chat(prompt=resolved_prompt, system_prompt=system_prompt)
-    except LLMError as exc:
+    except (LLMError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 
