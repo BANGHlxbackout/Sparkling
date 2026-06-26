@@ -15,6 +15,7 @@ from typing import Any, Dict, Iterable, List, Tuple
 from research_alpha.config import load_config, normalize_provider, provider_api_key_env, upsert_dotenv
 from research_alpha.connectors import ConnectorConfig, ConnectorError, harvest_acl_awards, harvest_cvf_awards, harvest_eccv_awards, harvest_icml_awards, harvest_neurips_awards, harvest_openalex, harvest_openreview, harvest_semantic_scholar
 from research_alpha.critique import CRITIQUE_SYSTEM_PROMPT, build_critique_prompt, parse_critique_response
+from research_alpha.eval import evaluate_batch, evaluate_idea, format_eval_report
 from research_alpha.db import (
     add_candidate_idea,
     add_paper,
@@ -968,6 +969,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run Genome, Pattern, and idea stages without an LLM, using only stored paper evidence.",
     )
 
+    eval_parser = subparsers.add_parser(
+        "eval",
+        help="Evaluate candidate ideas using Stanford 5-dimension LLM-as-Judge.",
+    )
+    eval_parser.add_argument("--idea-id", type=int, help="Evaluate a specific idea by its database ID.")
+    eval_parser.add_argument("--latest", action="store_true", help="Evaluate the most recent idea only.")
+    eval_parser.add_argument("--limit", default=5, type=int, help="How many recent ideas to evaluate (ignored when --idea-id or --latest is set).")
+    eval_parser.add_argument("--reviews", default=3, type=int, help="Number of independent reviews per idea.")
+    eval_parser.add_argument("--provider", choices=PROVIDER_CHOICES, help="Judge LLM provider (should differ from the generator provider).")
+    eval_parser.add_argument("--model", default="", help="Temporarily override the judge model.")
+    eval_parser.add_argument("--temperature", default=0.4, type=float, help="Judge LLM temperature.")
+
     return parser
 
 
@@ -1193,6 +1206,17 @@ def main(argv: list[str] | None = None) -> int:
             model=args.model,
             pattern_limit=args.patterns,
             genome_limit=args.genomes,
+        )
+    if args.command == "eval":
+        return cmd_eval(
+            config.root_dir,
+            idea_id=args.idea_id,
+            latest=args.latest,
+            limit=args.limit,
+            num_reviews=args.reviews,
+            provider=args.provider,
+            model=args.model,
+            temperature=args.temperature,
         )
     if args.command in {"run", "r"}:
         return cmd_run(
@@ -1511,7 +1535,7 @@ def cmd_ask(root_dir: Path, prompt: str | None, system_prompt: str, provider: st
         resolved_prompt = DEFAULT_ASK_SMOKE_PROMPT
     try:
         response = client.chat(prompt=resolved_prompt, system_prompt=system_prompt)
-    except LLMError as exc:
+    except (LLMError, ValueError, json.JSONDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
 
@@ -3686,6 +3710,73 @@ def cmd_list_candidate_ideas(root_dir: Path, limit: int) -> int:
     for row in rows:
         payload = json.loads(row["content_json"])
         print(f"[{row['id']}] {row['title']} :: {payload.get('paper_angle', '')}")
+    return 0
+
+
+def cmd_eval(
+    root_dir: Path,
+    *,
+    idea_id: int | None,
+    latest: bool,
+    limit: int,
+    num_reviews: int,
+    provider: str | None,
+    model: str,
+    temperature: float,
+) -> int:
+    config = load_config(root_dir)
+    ensure_layout(config)
+    init_db(config.db_path)
+    apply_llm_runtime_overrides(config, provider, model)
+
+    if idea_id is not None:
+        row = get_candidate_idea(config.db_path, idea_id)
+        if not row:
+            print(f"Candidate idea #{idea_id} not found.", file=sys.stderr)
+            return 1
+        rows = [row]
+    elif latest:
+        rows = list_candidate_ideas(config.db_path, limit=1)
+    else:
+        rows = list_candidate_ideas(config.db_path, limit=max(1, limit))
+
+    if not rows:
+        print("No candidate ideas to evaluate. Run `ra ideate` first.", file=sys.stderr)
+        return 1
+
+    client = LLMClient(config.llm)
+    if not client.is_configured():
+        print(
+            f"No API key configured for {config.llm.provider}. "
+            "Run `ra llm <provider> <key>` or set the matching environment variable.",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"Evaluating {len(rows)} idea(s) with {num_reviews} review(s) each "
+          f"(provider={config.llm.provider}, model={config.llm.resolved_model}) ...")
+
+    try:
+        results = evaluate_batch(
+            rows,
+            client,
+            num_reviews=max(1, num_reviews),
+            temperature=temperature,
+        )
+    except (LLMError, ValueError, json.JSONDecodeError) as exc:
+        print(f"LLM error during evaluation: {exc}", file=sys.stderr)
+        return 1
+
+    report = format_eval_report(results)
+    print(report)
+
+    output_path = config.output_dir / "eval_report.json"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(
+        json.dumps(results, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    print(f"\nFull results saved to {output_path}")
     return 0
 
 
